@@ -1,28 +1,35 @@
-"""Thin async client for the India Code (DSpace 7) public REST API.
+"""Async client for the India Code (DSpace 7) public REST API.
 
-India Code (https://indiacode.gov.in) is the Government of India's official
-repository of Central and State legislation. Its web UI is a DSpace 7 Angular
-app backed by a public, unauthenticated REST API at /server/api. Everything is
-linked through an ``act_id`` (for example ``AC_CEN_3_20_00035_187209_1523268996428``):
-the Act itself, each of its sections, and its rules, regulations, notifications,
-orders and so on all carry that id.
+India Code (https://indiacode.gov.in) is the Government of India's official repository
+of Central and State legislation. Its web UI is a DSpace 7 app backed by a public,
+unauthenticated REST API at /server/api. Everything is linked through an ``act_id``
+(for example ``AC_CEN_3_20_00035_187209_1523268996428``): the Act itself, each of its
+sections, and its rules, regulations, notifications, orders and so on all carry it.
 """
 
 from __future__ import annotations
 
 import asyncio
-import html
-import io
+import logging
+import os
 import re
-import time
-from collections import OrderedDict
+import shutil
+import subprocess
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
 
+from .cache import Cache
+from .parsing import order_pdfs, parse_chapters, text_file_for
+
+log = logging.getLogger(__name__)
+
 SITE = "https://indiacode.gov.in"
 API = f"{SITE}/server/api"
-USER_AGENT = "indiacode-mcp/0.1 (+https://modelcontextprotocol.io)"
+USER_AGENT = "indiacode-mcp/0.2 (+https://modelcontextprotocol.io)"
 
 # Values of the dc.identifier.collection field, i.e. the document types.
 DOCUMENT_TYPES: dict[str, str] = {
@@ -42,77 +49,29 @@ DOCUMENT_TYPES: dict[str, str] = {
 }
 COLLECTION_TO_TYPE = {v: k for k, v in DOCUMENT_TYPES.items()}
 
-# Jurisdictions exactly as India Code names them (the filter is case-sensitive).
-JURISDICTIONS = [
-    "CENTRAL",
-    "Andaman and Nicobar Islands", "Andhra Pradesh", "Arunachal Pradesh", "Assam",
-    "Bihar", "Chandigarh", "Chhattisgarh",
-    "Dadra and Nagar Haveli and Daman and Diu", "Delhi", "Goa", "Gujarat",
-    "Haryana", "Himachal Pradesh", "Jammu and Kashmir", "Jharkhand", "Karnataka",
-    "Kerala", "Ladakh", "Lakshadweep", "Madhya Pradesh", "Maharashtra", "Manipur",
-    "Meghalaya", "Mizoram", "Nagaland", "Odisha", "Puducherry", "Punjab",
-    "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh",
-    "Uttarakhand", "West Bengal",
-]
-_JURISDICTION_ALIASES = {
-    "central": "CENTRAL", "centre": "CENTRAL", "center": "CENTRAL", "union": "CENTRAL",
-    "india": "CENTRAL", "parliament": "CENTRAL", "cen": "CENTRAL",
-    "nct of delhi": "Delhi", "new delhi": "Delhi", "orissa": "Odisha",
-    "pondicherry": "Puducherry", "j&k": "Jammu and Kashmir", "jk": "Jammu and Kashmir",
-    "up": "Uttar Pradesh", "mp": "Madhya Pradesh", "tn": "Tamil Nadu", "wb": "West Bengal",
-    "uttaranchal": "Uttarakhand", "andaman": "Andaman and Nicobar Islands",
-    "daman and diu": "Dadra and Nagar Haveli and Daman and Diu",
-    "dadra and nagar haveli": "Dadra and Nagar Haveli and Daman and Diu",
-}
+# Historical repealed Acts have no document type at all; this finds them.
+REPEALED_CLAUSE = "-dc.identifier.collection:[* TO *]"
+
+TTL_SEARCH = 6 * 3600
+TTL_ITEM = 24 * 3600
+TTL_HANDLE = 7 * 86400
+TTL_FILE_TEXT = 90 * 86400  # keyed by file id and checksum, so effectively immutable
+
+MAX_PDF_MB = int(os.environ.get("INDIACODE_MAX_PDF_MB", "150"))
+OCR_MAX_PAGES = int(os.environ.get("INDIACODE_OCR_MAX_PAGES", "60"))
+# India Code's own text extraction sometimes stops at 100,000 characters; text of almost
+# exactly that length is treated as cut off.
+DSPACE_TEXT_CAP = range(99_900, 100_001)
+SHORT_TEXT = 2_000           # extracted text this short may mean a scanned PDF
+MIN_PAGE_CHARS = 40          # a page with less text than this is treated as scanned
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 HANDLE_RE = re.compile(r"(\d{5,}/\d+)")
-ACT_ID_RE = re.compile(r"^AC_[A-Z0-9_]+$", re.I)
-_LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
+ACT_ID_RE = re.compile(r"^AC_[A-Z0-9_\-]+$", re.I)
 
 
 class IndiaCodeError(Exception):
     """An anticipated failure with a message fit to show the model."""
-
-
-def normalize_jurisdiction(value: str | None) -> str | None:
-    if value is None or not value.strip():
-        return None
-    v = value.strip()
-    low = v.lower()
-    if low in _JURISDICTION_ALIASES:
-        return _JURISDICTION_ALIASES[low]
-    for j in JURISDICTIONS:
-        if j.lower() == low:
-            return j
-    matches = [j for j in JURISDICTIONS if low in j.lower()]
-    if len(matches) == 1:
-        return matches[0]
-    raise IndiaCodeError(
-        f"Unknown jurisdiction {value!r}. Use one of: " + ", ".join(JURISDICTIONS)
-    )
-
-
-def escape_query(text: str) -> str:
-    return _LUCENE_SPECIAL.sub(r"\\\1", text)
-
-
-def html_to_text(value: str | None) -> str:
-    """Turn India Code's HTML fragments into readable plain text."""
-    if not value:
-        return ""
-    s = value
-    s = re.sub(r"<sup>\s*([^<]{1,8}?)\s*</sup>", r"[\1]", s, flags=re.I)
-    s = re.sub(r"<\s*(br|hr)[^>]*>", "\n", s, flags=re.I)
-    s = re.sub(r"</\s*(p|div|center|li|tr|h\d|table)\s*>", "\n", s, flags=re.I)
-    s = re.sub(r"<\s*li[^>]*>", "\n- ", s, flags=re.I)
-    s = re.sub(r"<[^>]+>", "", s)
-    s = html.unescape(html.unescape(s))
-    s = s.replace(" ", " ").replace("\t", " ")
-    s = re.sub(r"[    ]+", " ", s)
-    s = re.sub(r" *\n *", "\n", s)
-    s = re.sub(r"\n{3,}", "\n\n", s)
-    return s.strip()
 
 
 def first(md: dict[str, list[dict[str, Any]]], key: str) -> str | None:
@@ -131,71 +90,36 @@ def page_url(handle: str | None, uuid: str | None = None) -> str | None:
     return None
 
 
-def natural_key(section_number: str | None) -> tuple:
-    s = (section_number or "").strip()
-    m = re.match(r"^(\d+)(.*)$", s)
-    if m:
-        return (0, int(m.group(1)), m.group(2).strip(" .-").upper())
-    return (1, 0, s.upper())
+def jurisdiction_clause(name: str) -> str:
+    # A query clause rather than an exact-match filter, so letter case does not matter.
+    return f'dc.identifier.state_name:"{name}"'
 
 
-def normalize_section_number(value: str) -> list[str]:
-    """Candidate spellings for a section number such as '10A', '10-A' or 's. 10 A'."""
-    v = value.strip()
-    v = re.sub(r"^(section|sec\.?|s\.)\s*", "", v, flags=re.I).strip()
-    compact = re.sub(r"[\s\-]+", "", v)
-    out = [v, compact, compact.upper()]
-    m = re.match(r"^(\d+)([A-Za-z]+)$", compact)
-    if m:
-        out += [f"{m.group(1)}-{m.group(2).upper()}", f"{m.group(1)} {m.group(2).upper()}"]
-    seen: list[str] = []
-    for c in out:
-        if c and c not in seen:
-            seen.append(c)
-    return seen
-
-
-class _TTLCache:
-    def __init__(self, max_items: int = 512, ttl: float = 3600.0) -> None:
-        self.max_items, self.ttl = max_items, ttl
-        self._d: OrderedDict[str, tuple[float, Any]] = OrderedDict()
-
-    def get(self, key: str) -> Any:
-        hit = self._d.get(key)
-        if hit is None:
-            return None
-        ts, val = hit
-        if time.monotonic() - ts > self.ttl:
-            self._d.pop(key, None)
-            return None
-        self._d.move_to_end(key)
-        return val
-
-    def set(self, key: str, val: Any) -> None:
-        self._d[key] = (time.monotonic(), val)
-        self._d.move_to_end(key)
-        while len(self._d) > self.max_items:
-            self._d.popitem(last=False)
+def ocr_available() -> bool:
+    enabled = os.environ.get("INDIACODE_OCR", "on").lower() not in ("off", "0", "false", "no")
+    return enabled and shutil.which("tesseract") is not None
 
 
 class IndiaCodeClient:
-    def __init__(self, timeout: float = 45.0, max_concurrency: int = 4) -> None:
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None, cache: Cache | None = None,
+                 timeout: float = 60.0, max_concurrency: int = 4) -> None:
         self._http = httpx.AsyncClient(
             base_url=API,
             timeout=timeout,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+            transport=transport,
         )
         self._sem = asyncio.Semaphore(max_concurrency)
-        self._cache = _TTLCache()
+        self.cache = cache if cache is not None else Cache()
 
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    # ---------------------------------------------------------------- HTTP
-    async def _get(self, path: str, params: list[tuple[str, str]] | None = None) -> Any:
-        key = path + "?" + "&".join(f"{k}={v}" for k, v in (params or []))
-        cached = self._cache.get(key)
+    # ------------------------------------------------------------------ HTTP
+    async def _get(self, path: str, params: list[tuple[str, str]] | None = None, ttl: float = TTL_SEARCH) -> Any:
+        key = "api:" + path + "?" + "&".join(f"{k}={v}" for k, v in (params or []))
+        cached = self.cache.get(key)
         if cached is not None:
             return cached
         last_exc: Exception | None = None
@@ -216,23 +140,40 @@ class IndiaCodeClient:
             if r.status_code >= 400:
                 raise IndiaCodeError(f"India Code rejected the request (HTTP {r.status_code}): {r.text[:300]}")
             data = r.json()
-            self._cache.set(key, data)
+            self.cache.set(key, data, ttl)
             return data
         raise IndiaCodeError(f"India Code is not responding right now ({last_exc}). Try again shortly.")
 
-    async def _get_bytes(self, url: str, max_bytes: int) -> bytes:
-        async with self._sem:
-            async with self._http.stream("GET", url, headers={"Accept": "*/*"}) as r:
-                if r.status_code >= 400:
-                    raise IndiaCodeError(f"Could not download file (HTTP {r.status_code})")
-                buf = bytearray()
-                async for chunk in r.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise IndiaCodeError(f"File is larger than {max_bytes // 1_000_000} MB; open it from the link instead.")
-                return bytes(buf)
+    async def _download(self, url: str, max_bytes: int, suffix: str = "") -> str:
+        """Stream a file to a temporary path (the caller deletes it)."""
+        fd, path = tempfile.mkstemp(prefix="indiacode-", suffix=suffix)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb") as out:
+                async with self._sem:
+                    async with self._http.stream("GET", url, headers={"Accept": "*/*"}) as r:
+                        if r.status_code >= 400:
+                            raise IndiaCodeError(f"Could not download file (HTTP {r.status_code})")
+                        async for chunk in r.aiter_bytes():
+                            size += len(chunk)
+                            if size > max_bytes:
+                                raise IndiaCodeError(
+                                    f"File is larger than {max_bytes // 1_000_000} MB; open it from the link instead.")
+                            out.write(chunk)
+            return path
+        except BaseException:
+            os.unlink(path)
+            raise
 
-    # -------------------------------------------------------------- search
+    async def _download_text(self, url: str) -> str:
+        path = await self._download(url, 50_000_000)
+        try:
+            with open(path, "rb") as f:
+                return f.read().decode("utf-8", errors="replace").strip()
+        finally:
+            os.unlink(path)
+
+    # ---------------------------------------------------------------- search
     async def discover(
         self,
         query: str = "*",
@@ -262,13 +203,12 @@ class IndiaCodeClient:
         data = await self._get(f"/discover/facets/{facet}", params)
         return {v["label"]: v.get("count", 0) for v in data.get("_embedded", {}).get("values", [])}
 
-    # --------------------------------------------------------------- items
-    async def item(self, uuid: str, embed_files: bool = True) -> dict[str, Any]:
-        params = [("embed", "bundles/bitstreams")] if embed_files else None
-        return await self._get(f"/core/items/{uuid}", params)
+    # ----------------------------------------------------------------- items
+    async def item(self, uuid: str) -> dict[str, Any]:
+        return await self._get(f"/core/items/{uuid}", [("embed", "bundles/bitstreams")], ttl=TTL_ITEM)
 
     async def item_by_handle(self, handle: str) -> dict[str, Any]:
-        found = await self._get("/pid/find", [("id", handle)])
+        found = await self._get("/pid/find", [("id", handle)], ttl=TTL_HANDLE)
         if found.get("type") != "item":
             raise IndiaCodeError(f"Handle {handle} is a {found.get('type')}, not a document.")
         return await self.item(found["uuid"])
@@ -297,7 +237,7 @@ class IndiaCodeClient:
             raise IndiaCodeError(f"No Act with act_id {act_id} on India Code.")
         return await self.item(items[0]["uuid"])
 
-    async def all_children(self, act_id: str, collection: str, cap: int = 2000) -> list[dict[str, Any]]:
+    async def all_children(self, act_id: str, collection: str, cap: int = 3000) -> list[dict[str, Any]]:
         filters = [("act_id", act_id), ("identifier_collection", collection)]
         size = 100
         items, page = await self.discover(filters=filters, size=size)
@@ -309,7 +249,7 @@ class IndiaCodeClient:
                 items.extend(chunk)
         return items[:cap]
 
-    # --------------------------------------------------------------- files
+    # ----------------------------------------------------------------- files
     @staticmethod
     def files(item: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
         out: dict[str, list[dict[str, Any]]] = {}
@@ -320,39 +260,156 @@ class IndiaCodeClient:
                     "name": bs.get("name"),
                     "size_bytes": bs.get("sizeBytes"),
                     "download_url": f"{API}/core/bitstreams/{bs['uuid']}/content",
+                    "_uuid": bs["uuid"],
+                    "_md5": (bs.get("checkSum") or {}).get("value", ""),
                 })
         return out
 
-    async def document_text(self, item: dict[str, Any]) -> tuple[str, str]:
-        """Full text of an item's attached document. Returns (text, source)."""
+    @staticmethod
+    def public_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in f.items() if not k.startswith("_")} for f in files]
+
+    async def document_text(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Full text of an item's attached document, English PDF first.
+
+        Returns {"text", "source", "ocr_pages"}. Uses India Code's own extracted text
+        when it is complete; otherwise reads the PDF, running OCR on scanned pages.
+        """
         files = self.files(item)
-        texts = files.get("TEXT", [])
-        pdfs = [f for f in files.get("ORIGINAL", []) if (f["name"] or "").lower().endswith(".pdf")]
-        # India Code's own extracted text (DSpace TEXT bundle) is quick to fetch but is
-        # cut off at 100,000 characters per file, so long documents fall back to the PDF.
-        if texts:
-            t = texts[0]
-            raw = await self._get_bytes(t["download_url"], 15_000_000)
-            text = raw.decode("utf-8", errors="replace").strip()
-            truncated = len(text) >= _DSPACE_TEXT_CAP
-            if not truncated or not pdfs:
-                note = " (cut off at India Code's 100,000-character limit)" if truncated else ""
-                return text, f"text extracted by India Code from {t['name'].removesuffix('.txt')}{note}"
-        if pdfs:
-            pdf = pdfs[0]
-            raw = await self._get_bytes(pdf["download_url"], 40_000_000)
-            text = await asyncio.to_thread(_pdf_text, raw)
-            if not text:
-                return "", f"{pdf['name']} has no extractable text (probably a scan)"
-            return text, f"text extracted from {pdf['name']}"
-        return "", "no attached document"
+        pdfs = order_pdfs(files.get("ORIGINAL", []))
+        if not pdfs:
+            return {"text": "", "source": "no attached PDF", "ocr_pages": []}
+        pdf = pdfs[0]
+        tfile = text_file_for(pdf["name"], files.get("TEXT", []))
+        if tfile:
+            key = f"text:{tfile['_uuid']}:{tfile['_md5']}"
+            text = self.cache.get(key)
+            if text is None:
+                text = await self._download_text(tfile["download_url"])
+                self.cache.set(key, text, TTL_FILE_TEXT)
+            if len(text) >= SHORT_TEXT and len(text) not in DSPACE_TEXT_CAP:
+                return {"text": text, "source": f"text extracted by India Code from {pdf['name']}", "ocr_pages": []}
+        return await self.pdf_text(pdf)
+
+    async def pdf_text(self, pdf: dict[str, Any]) -> dict[str, Any]:
+        key = f"pdf:{pdf['_uuid']}:{pdf['_md5']}:ocr={int(ocr_available())}:{OCR_MAX_PAGES}"
+        cached = self.cache.get(key)
+        if cached is not None:
+            return cached
+        path = await self._download(pdf["download_url"], MAX_PDF_MB * 1_000_000, ".pdf")
+        try:
+            result = await asyncio.to_thread(_extract_pdf, path, ocr_available(), OCR_MAX_PAGES)
+        finally:
+            os.unlink(path)
+        parts = [f"text read from {pdf['name']}"]
+        if result["ocr_pages"]:
+            parts.append(f"OCR on {len(result['ocr_pages'])} scanned page(s): machine-read, so check names and figures against the PDF")
+        if result["skipped_ocr_pages"]:
+            if ocr_available():
+                parts.append(f"{len(result['skipped_ocr_pages'])} more scanned page(s) not read (OCR limit of {OCR_MAX_PAGES} pages)")
+            else:
+                parts.append(f"{len(result['skipped_ocr_pages'])} scanned page(s) not read (OCR is not installed)")
+        out = {"text": result["text"], "source": "; ".join(parts), "ocr_pages": result["ocr_pages"]}
+        self.cache.set(key, out, TTL_FILE_TEXT)
+        return out
+
+    async def chapters(self, item: dict[str, Any], section_numbers: list[str]) -> list[dict[str, Any]]:
+        """Chapter outline of an Act, from the arrangement of sections in its English PDF."""
+        files = self.files(item)
+        pdfs = order_pdfs(files.get("ORIGINAL", []))
+        if not pdfs:
+            return []
+        pdf = pdfs[0]
+        key = f"chapters:{pdf['_uuid']}:{pdf['_md5']}"
+        cached = self.cache.get(key)
+        if cached is None:
+            text = ""
+            tfile = text_file_for(pdf["name"], files.get("TEXT", []))
+            if tfile:
+                tkey = f"text:{tfile['_uuid']}:{tfile['_md5']}"
+                text = self.cache.get(tkey)
+                if text is None:
+                    text = await self._download_text(tfile["download_url"])
+                    self.cache.set(tkey, text, TTL_FILE_TEXT)
+            if "ARRANGEMENT OF SECTIONS" not in text:
+                path = await self._download(pdf["download_url"], MAX_PDF_MB * 1_000_000, ".pdf")
+                try:
+                    text = await asyncio.to_thread(_pdf_head_text, path, 40)
+                finally:
+                    os.unlink(path)
+            cached = parse_chapters(text)
+            self.cache.set(key, cached, TTL_FILE_TEXT)
+        known = set(section_numbers)
+        chapters = [dict(c) for c in cached if c["first_section"] in known]
+        return chapters if len(chapters) >= 2 else []
 
 
-_DSPACE_TEXT_CAP = 99_990
+# ------------------------------------------------------------------ PDF work (threads)
 
-
-def _pdf_text(raw: bytes) -> str:
+def _pdf_head_text(path: str, max_pages: int) -> str:
     from pypdf import PdfReader
 
-    reader = PdfReader(io.BytesIO(raw))
-    return "\n\n".join((p.extract_text() or "") for p in reader.pages).strip()
+    reader = PdfReader(path)
+    out = []
+    for i, page in enumerate(reader.pages):
+        if i >= max_pages:
+            break
+        out.append(page.extract_text() or "")
+    return "\n".join(out)
+
+
+# PDFium is not thread-safe: render one page at a time, then run Tesseract in parallel.
+_PDFIUM_LOCK = threading.Lock()
+
+
+def _ocr_page(path: str, index: int) -> str:
+    import pypdfium2 as pdfium
+
+    with _PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(path)
+        try:
+            bitmap = doc[index].render(scale=300 / 72, grayscale=True)
+            w, h, stride = bitmap.width, bitmap.height, bitmap.stride
+            buf = bytes(bitmap.buffer)
+            bitmap.close()
+        finally:
+            doc.close()
+    rows = buf if stride == w else b"".join(buf[y * stride: y * stride + w] for y in range(h))
+    image = f"P5 {w} {h} 255\n".encode() + rows
+    # One thread per Tesseract process: several run side by side, and Tesseract's own
+    # threading on top of that swamps the CPU.
+    env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    try:
+        proc = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--dpi", "300"],
+                              input=image, capture_output=True, timeout=120, env=env)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log.warning("OCR failed on page %d: %s", index + 1, e)
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _extract_pdf(path: str, ocr: bool, max_ocr_pages: int) -> dict[str, Any]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(path)
+    pages = []
+    for page in reader.pages:
+        try:
+            pages.append((page.extract_text() or "").strip())
+        except Exception:  # a malformed page should not sink the whole document
+            pages.append("")
+    scanned = [i for i, t in enumerate(pages) if len(re.sub(r"\s", "", t)) < MIN_PAGE_CHARS]
+    to_ocr = scanned[:max_ocr_pages] if ocr else []
+    if to_ocr:
+        workers = max(1, min(4, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda i: _ocr_page(path, i), to_ocr))
+        for i, text in zip(to_ocr, results):
+            if len(text) > len(pages[i]):
+                pages[i] = text
+    text = "\n\n".join(f"[Page {i + 1}]\n{t}" for i, t in enumerate(pages) if t)
+    return {
+        "text": text.strip(),
+        "ocr_pages": [i + 1 for i in to_ocr],
+        "skipped_ocr_pages": [i + 1 for i in scanned if i not in set(to_ocr)],
+    }

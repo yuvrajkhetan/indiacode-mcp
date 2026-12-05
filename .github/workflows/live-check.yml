@@ -1,0 +1,26 @@
+name: Daily live check
+
+# Runs the live tests against indiacode.gov.in every day, so a change on India Code's
+# side (its API is not an official, documented one) is noticed quickly. A failed run
+# emails the repository's watchers, as GitHub does for any failed scheduled workflow.
+
+on:
+  schedule:
+    - cron: "17 2 * * *"   # 07:47 IST
+  workflow_dispatch:
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Tesseract (for the OCR check)
+        run: sudo apt-get update -q && sudo apt-get install -y -q tesseract-ocr tesseract-ocr-eng
+      - run: uv sync --frozen
+      - name: Live tests
+        run: uv run pytest -m live -v
+      - name: Coverage sweep across all jurisdictions
+        if: always()
+        run: uv run python tests/state_sweep.py coverage.md && cat coverage.md >> "$GITHUB_STEP_SUMMARY"
