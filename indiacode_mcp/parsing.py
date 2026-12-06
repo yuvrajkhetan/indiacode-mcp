@@ -285,7 +285,8 @@ def text_file_for(pdf_name: str, texts: list[dict[str, Any]]) -> dict[str, Any] 
 
 # --------------------------------------------------------------------------- chapters
 
-_CHAPTER = re.compile(r"^(CHAPTER|PART)\s+([IVXLCDM]+[A-Z]{0,2}|\d+[A-Z]{0,2})\b\.?\s*[-—–.:]*\s*(.*)$")
+# PDF text sometimes loses the space ("CHAPTERV"), so CHAPTER may run straight into its number.
+_CHAPTER = re.compile(r"^(CHAPTER(?=\s*[IVXLCDM\d])|PART(?=\s))\s*([IVXLCDM]+[A-Z]{0,2}|\d+[A-Z]{0,2})\b\.?\s*[-—–.:]*\s*(.*)$")
 _SECTION = re.compile(r"^(\d{1,4}[A-Z]{0,4})\.\s+\S")
 _BODY_START = re.compile(r"\bACT\s+NO\.?\s*\d+\s+OF\s+\d{4}|\bBE\s+it\s+enacted\b", re.I)
 

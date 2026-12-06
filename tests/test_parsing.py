@@ -184,6 +184,13 @@ def test_parse_chapters():
     assert ch[2]["first_section"] == "5A"
 
 
+def test_parse_chapters_when_pdf_text_drops_the_space():
+    # The Companies Act, 2013 and the Online Gaming Act, 2025 PDFs read "CHAPTERV".
+    text = ARRANGEMENT.replace("CHAPTER II\nOF CONTRACTS", "CHAPTERV\nOF CONTRACTS")
+    assert [c["chapter"] for c in parse_chapters(text)] == ["CHAPTER I", "CHAPTER V", "CHAPTER IIA"]
+    assert parse_chapters("ARRANGEMENT OF SECTIONS\nCHAPTERS\n1. One.\nPARTICULARS\n2. Two.") == []
+
+
 def test_parse_chapters_without_arrangement():
     assert parse_chapters("no arrangement here") == []
 
