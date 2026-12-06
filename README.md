@@ -87,14 +87,13 @@ then restart Claude Desktop:
 claude.ai connectors talk to a server over HTTPS, so the server must be hosted somewhere
 with a public URL. It serves MCP (Streamable HTTP, stateless) at `/mcp`.
 
-1. Deploy the included `Dockerfile` (it includes Tesseract) to any container host:
-   Google Cloud Run, Render, Fly.io, Railway, or a VM behind a reverse proxy. It listens on
-   `$PORT` (default 8000). Mount a volume at `/data` so the cache survives restarts.
-   For example, on Cloud Run:
+1. Deploy the included `Dockerfile` (it includes Tesseract) to any container host. It
+   listens on `$PORT` (default 8000).
 
-   ```bash
-   gcloud run deploy india-code-mcp --source . --region asia-south1 --allow-unauthenticated --memory 1Gi
-   ```
+   **Google Cloud Run, free:** [docs/cloud-run.md](docs/cloud-run.md) is a step-by-step
+   guide. `deploy/cloud-run.sh` sets everything up from Cloud Shell, within Google's free
+   allowance, with a budget, a secret address and a kill switch that switches billing off
+   if the project ever starts to cost money.
 
 2. In claude.ai, go to **Settings > Connectors > Add custom connector** and enter
    `https://<your-host>/mcp`. Organisation owners can add it for everyone under
@@ -118,6 +117,10 @@ uv run indiacode-mcp --transport http --port 8000
 | `INDIACODE_MAX_PDF_MB` | `150` | Largest PDF the connector will download. |
 | `INDIACODE_OCR` | `on` | Set `off` to skip OCR on scanned pages. |
 | `INDIACODE_OCR_MAX_PAGES` | `60` | Most scanned pages OCR'd per document (about 1 second a page on 4 cores). |
+| `INDIACODE_OCR_WORKERS` | CPU count, up to 4 | Scanned pages OCR'd at once across all requests (each uses about 250 MB). |
+| `MCP_PATH` | `/mcp` | URL path of the MCP endpoint in HTTP mode. A hard-to-guess path acts as a shared secret. |
+| `BILLING_KILL_SWITCH_PATH` | unset | Cloud Run only: path that receives budget alerts from Pub/Sub. See `indiacode_mcp/billing_guard.py`. |
+| `BILLING_KILL_AT` | `1` | Cost this month, in the billing account's currency, at which the kill switch disables billing. |
 
 Searches are cached for 6 hours, documents for 24 hours, and extracted text (including
 OCR results) for 90 days, keyed to each file's checksum.

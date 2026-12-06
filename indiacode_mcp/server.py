@@ -580,21 +580,35 @@ async def read_document(
     return out
 
 
+def _url_path(value: str, name: str) -> str:
+    if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", value):
+        raise SystemExit(f"{name} must be a URL path starting with /, such as /mcp")
+    return value
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="India Code MCP server")
     parser.add_argument("--transport", choices=["stdio", "http"], default=os.environ.get("MCP_TRANSPORT", "stdio"))
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     if args.transport == "stdio":
         mcp.run("stdio")
     else:
+        mcp_path = _url_path(os.environ.get("MCP_PATH", "/mcp"), "MCP_PATH")
+        kill_path = os.environ.get("BILLING_KILL_SWITCH_PATH")
+        if kill_path:
+            from . import billing_guard
+
+            billing_guard.install(mcp, _url_path(kill_path, "BILLING_KILL_SWITCH_PATH"),
+                                  float(os.environ.get("BILLING_KILL_AT", "1")))
         mcp.run(
             "streamable-http",
             host=args.host,
             port=args.port,
-            streamable_http_path="/mcp",
+            streamable_http_path=mcp_path,
             stateless_http=True,
             json_response=True,
         )

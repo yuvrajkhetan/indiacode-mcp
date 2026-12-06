@@ -1,0 +1,8 @@
+# Builds the connector's container image. Used by deploy/cloud-run.sh.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-t", "$_IMAGE", "."]
+images: ["$_IMAGE"]
+options:
+  # Keep build logs in Cloud Logging (free up to 50 GiB a month) rather than a storage bucket.
+  logging: CLOUD_LOGGING_ONLY

@@ -1,0 +1,9 @@
+# Only what the Dockerfile needs is uploaded to Cloud Build.
+.git
+.github
+.venv
+__pycache__
+tests
+docs
+deploy
+*.md

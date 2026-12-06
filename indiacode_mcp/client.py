@@ -59,6 +59,9 @@ TTL_FILE_TEXT = 90 * 86400  # keyed by file id and checksum, so effectively immu
 
 MAX_PDF_MB = int(os.environ.get("INDIACODE_MAX_PDF_MB", "150"))
 OCR_MAX_PAGES = int(os.environ.get("INDIACODE_OCR_MAX_PAGES", "60"))
+# Tesseract processes allowed at once across all requests (each can use ~250 MB).
+OCR_WORKERS = max(1, int(os.environ.get("INDIACODE_OCR_WORKERS", "0")) or min(4, os.cpu_count() or 1))
+_OCR_SLOTS = threading.BoundedSemaphore(OCR_WORKERS)
 # India Code's own text extraction sometimes stops at 100,000 characters; text of almost
 # exactly that length is treated as cut off.
 DSPACE_TEXT_CAP = range(99_900, 100_001)
@@ -380,8 +383,9 @@ def _ocr_page(path: str, index: int) -> str:
     # threading on top of that swamps the CPU.
     env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
     try:
-        proc = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--dpi", "300"],
-                              input=image, capture_output=True, timeout=120, env=env)
+        with _OCR_SLOTS:
+            proc = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--dpi", "300"],
+                                  input=image, capture_output=True, timeout=120, env=env)
     except (subprocess.TimeoutExpired, OSError) as e:
         log.warning("OCR failed on page %d: %s", index + 1, e)
         return ""
@@ -401,8 +405,7 @@ def _extract_pdf(path: str, ocr: bool, max_ocr_pages: int) -> dict[str, Any]:
     scanned = [i for i, t in enumerate(pages) if len(re.sub(r"\s", "", t)) < MIN_PAGE_CHARS]
     to_ocr = scanned[:max_ocr_pages] if ocr else []
     if to_ocr:
-        workers = max(1, min(4, os.cpu_count() or 1))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=OCR_WORKERS) as pool:
             results = list(pool.map(lambda i: _ocr_page(path, i), to_ocr))
         for i, text in zip(to_ocr, results):
             if len(text) > len(pages[i]):
