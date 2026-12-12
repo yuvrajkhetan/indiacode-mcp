@@ -150,7 +150,11 @@ at once and Google deletes the project after 30 days. Also delete the budget und
 ## If something goes wrong
 
 - **"no billing account linked"**: do step 4, then run the script again.
-- **Permission errors**: you need to be an Owner of the project and a Billing Account
+- **"Propagation of the new permission may take a few minutes"** (often with
+  `PERMISSION_DENIED` and `serviceusage`): Google is still switching services on for a new
+  project. The script waits and tries again for up to 5 minutes by itself. If it still
+  stops, wait 10 minutes and run it again.
+- **Other permission errors**: you need to be an Owner of the project and a Billing Account
   Administrator. Whoever created the account and project has both.
 - **"allow-unauthenticated" or "domain restricted sharing" errors**: your Google account
   belongs to an organisation (for example a Google Workspace domain) whose policy blocks

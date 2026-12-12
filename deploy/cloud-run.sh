@@ -16,7 +16,7 @@
 # Safe to run again: it keeps the connector's address and only changes what is missing.
 # See docs/cloud-run.md for the step-by-step guide.
 
-set -euo pipefail
+set -Eeuo pipefail
 
 PROJECT_ID="${PROJECT_ID:-$(gcloud config get-value project 2>/dev/null || true)}"
 REGION="${REGION:-us-central1}"
@@ -30,6 +30,30 @@ SUBSCRIPTION="billing-kill-switch"
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[31mStopped: %s\033[0m\n' "$*" >&2; exit 1; }
+# Any other failure also ends with a "Stopped:" line (once, not again from inside $(...)).
+on_error() {
+  local line="$1"
+  (( BASH_SUBSHELL == 0 )) && printf '\n\033[31mStopped: the step above failed (line %s of the script; see the message above). Running this script again is safe.\033[0m\n' "$line" >&2
+  exit 1
+}
+trap 'on_error $LINENO' ERR
+# For the first few minutes after a service is switched on or access is granted, Google can
+# refuse requests ("Propagation of the new permission may take a few minutes"). Wait and try
+# again, for up to 5 minutes; any other error stops at once.
+retry() {
+  local out err attempt status
+  out="$(mktemp)"; err="$(mktemp)"
+  for attempt in $(seq 1 11); do
+    if "$@" >"$out" 2> >(tee "$err" >&2); then status=0; else status=$?; fi
+    wait "$!" 2>/dev/null || true   # let tee finish writing the error file
+    if (( status == 0 )); then cat "$out"; rm -f "$out" "$err"; return 0; fi
+    if (( attempt == 11 )) || ! grep -qiE 'propagat|serviceusage|SERVICE_DISABLED|has not been used in project|it is disabled' "$err"; then
+      cat "$out"; rm -f "$out" "$err"; return "$status"
+    fi
+    printf 'Google is still switching things on for this project. Trying again in 30 seconds (%s of 10).\n' "$attempt" >&2
+    sleep "${RETRY_WAIT:-30}"
+  done
+}
 
 [[ -f Dockerfile && -f deploy/cloudbuild.yaml ]] || fail "run this from the indiacode-mcp folder (cd indiacode-mcp)."
 [[ -n "$PROJECT_ID" ]] || fail "no project chosen. Run: gcloud config set project YOUR_PROJECT_ID"
@@ -74,7 +98,7 @@ bind "$BUILD_SA" roles/logging.logWriter
 
 say "4/9 Image storage that keeps only the 2 newest images (free up to 0.5 GB)"
 gcloud artifacts repositories describe "$REPO" --location="$REGION" >/dev/null 2>&1 ||
-  gcloud artifacts repositories create "$REPO" --repository-format=docker --location="$REGION" \
+  retry gcloud artifacts repositories create "$REPO" --repository-format=docker --location="$REGION" \
     --description="India Code connector images"
 POLICY="$(mktemp)"
 cat > "$POLICY" <<'JSON'
@@ -88,7 +112,7 @@ rm -f "$POLICY"
 
 say "5/9 Building the image (about 3 minutes; free up to 2,500 build-minutes a month)"
 gcloud storage buckets describe "gs://$BUCKET" >/dev/null 2>&1 ||
-  gcloud storage buckets create "gs://$BUCKET" --location="$REGION" --uniform-bucket-level-access
+  retry gcloud storage buckets create "gs://$BUCKET" --location="$REGION" --uniform-bucket-level-access
 LIFECYCLE="$(mktemp)"
 echo '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}' > "$LIFECYCLE"
 gcloud storage buckets update "gs://$BUCKET" --lifecycle-file="$LIFECYCLE" >/dev/null
@@ -96,13 +120,13 @@ rm -f "$LIFECYCLE"
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member="serviceAccount:$BUILD_SA" --role=roles/storage.objectViewer >/dev/null
 IMAGE="$REGION-docker.pkg.dev/$PROJECT_ID/$REPO/server:$(date +%Y%m%d-%H%M%S)"
-BUILD_ID="$(gcloud builds submit . --config=deploy/cloudbuild.yaml --region="$REGION" \
+BUILD_ID="$(retry gcloud builds submit . --config=deploy/cloudbuild.yaml --region="$REGION" \
   --service-account="projects/$PROJECT_ID/serviceAccounts/$BUILD_SA" \
   --gcs-source-staging-dir="gs://$BUCKET/source" \
   --substitutions="_IMAGE=$IMAGE" --async --format='value(id)')"
 echo "Build $BUILD_ID started."
 while :; do
-  STATUS="$(gcloud builds describe "$BUILD_ID" --region="$REGION" --format='value(status)')"
+  STATUS="$(retry gcloud builds describe "$BUILD_ID" --region="$REGION" --format='value(status)')"
   case "$STATUS" in
     SUCCESS) echo "Build finished."; break ;;
     QUEUED|WORKING|PENDING) printf '.'; sleep 10 ;;
@@ -128,7 +152,7 @@ KILL_PATH="$(read_env BILLING_KILL_SWITCH_PATH)"; KILL_PATH="${KILL_PATH:-/billi
 # Limits: one instance at most, no idle instances, CPU billed only while answering a request,
 # no extra start-up CPU. 1 vCPU with 2 GiB uses the free CPU and memory allowances at the
 # same rate, so the extra memory costs nothing and leaves room for OCR.
-gcloud run deploy "$SERVICE" --image="$IMAGE" --region="$REGION" \
+retry gcloud run deploy "$SERVICE" --image="$IMAGE" --region="$REGION" \
   --service-account="$RUN_SA" --allow-unauthenticated \
   --max=1 --min=0 --cpu=1 --memory=2Gi --concurrency=8 --timeout=300 \
   --cpu-throttling --no-cpu-boost \
@@ -136,11 +160,11 @@ gcloud run deploy "$SERVICE" --image="$IMAGE" --region="$REGION" \
 URL="$(gcloud run services describe "$SERVICE" --region="$REGION" --format='value(status.url)')"
 
 say "7/9 Connecting budget alerts to the kill switch"
-gcloud pubsub topics describe "$TOPIC" >/dev/null 2>&1 || gcloud pubsub topics create "$TOPIC"
+gcloud pubsub topics describe "$TOPIC" >/dev/null 2>&1 || retry gcloud pubsub topics create "$TOPIC"
 if gcloud pubsub subscriptions describe "$SUBSCRIPTION" >/dev/null 2>&1; then
   gcloud pubsub subscriptions modify-push-config "$SUBSCRIPTION" --push-endpoint="$URL$KILL_PATH"
 else
-  gcloud pubsub subscriptions create "$SUBSCRIPTION" --topic="$TOPIC" --push-endpoint="$URL$KILL_PATH" \
+  retry gcloud pubsub subscriptions create "$SUBSCRIPTION" --topic="$TOPIC" --push-endpoint="$URL$KILL_PATH" \
     --ack-deadline=60 --message-retention-duration=1d
 fi
 
@@ -155,7 +179,7 @@ if [[ -n "$BUDGET_ID" ]]; then
 else
   # Emails go to the billing account's administrators at 50% and 100%; Pub/Sub messages go
   # to the kill switch several times a day whatever the spend.
-  gcloud billing budgets create --billing-account="$BILLING_ACCOUNT" --display-name="$BUDGET_NAME" \
+  retry gcloud billing budgets create --billing-account="$BILLING_ACCOUNT" --display-name="$BUDGET_NAME" \
     --budget-amount="${KILL_AT}${CURRENCY}" --filter-projects="projects/$PROJECT_NUMBER" \
     --threshold-rule=percent=0.5 --threshold-rule=percent=1.0 \
     --notifications-rule-pubsub-topic="projects/$PROJECT_ID/topics/$TOPIC" >/dev/null
