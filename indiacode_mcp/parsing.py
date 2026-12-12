@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from typing import Any, Iterable
 
 # --------------------------------------------------------------------------- jurisdictions
@@ -352,3 +353,101 @@ def assign_chapters(section_numbers: list[str], chapters: list[dict[str, Any]]) 
         if current:
             out[num] = current
     return out
+
+
+# ------------------------------------------------------------------ text quality
+#
+# India Code's own text for old or scanned documents is often a poor OCR of the scan
+# ("Received tlie ccsse~zt of tlze Goves.~zo~~"). These checks decide when to OCR a
+# document again and whether the result is better, and flag text that stays unreliable.
+
+SUSPECT_QUALITY = 0.90   # below this, try our own OCR
+POOR_QUALITY = 0.85      # below this after everything, warn that the text is unreliable
+
+_WORD = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)*")
+_WORD_CASE = re.compile(r"[a-z]+|[A-Z][a-z]+|[A-Z]+")
+_EDGE_PUNCT = "()[]{}.,;:'\"“”‘’—–-*!?|/\\"
+_NOT_A_WORD = re.compile(r"[\d.,()\-/:]+|[ivxlcdm]+|[IVXLCDM]+|\d+[A-Za-z]{0,3}|\(?[a-z]{1,2}\)?|[A-Z]\.?")
+# Common Hindi words as they appear when Hindi in the legacy Kruti Dev font is read as
+# Latin text: ke, ka, ki, mein, hai, aur, ki (that), se, ya.
+_KRUTIDEV_WORDS = {"ds", "dk", "dh", "esa", "gS", "vkSj", "fd", "ls", ";k", "dks", "rFkk", "gks", "fy;s", "x;k"}
+
+
+def is_legacy_hindi(text: str) -> bool:
+    """Hindi typed in a legacy font, which reads as Latin junk ("foHkkx ea=ky;")."""
+    toks = text.split()
+    if len(toks) < 30:
+        return False
+    hits = sum(t.strip(",.-") in _KRUTIDEV_WORDS for t in toks)
+    return hits / len(toks) > 0.04 or text.count("¼") + text.count("½") > len(toks) / 50
+
+
+def _other_script(tok: str) -> bool:
+    """A word in another script (Hindi in Devanagari, for example): not English, not junk."""
+    return any((ch.isalpha() and ord(ch) > 0x24F) or unicodedata.category(ch) in ("Mn", "Mc") for ch in tok)
+
+
+# Gazette numbers, file references and the like ("G.S.R", "133(E)", "Delhi-110064",
+# "2(11)/2023-CL&DG"): neither words nor junk. Letter-digit mash-ups with no such
+# punctuation ("I8BCi") still count as junk.
+_REFERENCE = re.compile(r"(?:[A-Za-z]\.){1,5}[A-Za-z]?|(?=.*\d)(?=.*[/()\-:&+_]).+")
+
+
+def _word_tokens(text: str) -> list[str]:
+    toks = (t.strip(_EDGE_PUNCT) for t in re.split(r"[\s—–]+", text))
+    return [t for t in toks if t and not _NOT_A_WORD.fullmatch(t) and not _REFERENCE.fullmatch(t)
+            and not _other_script(t)]
+
+
+def _is_good_word(tok: str) -> bool:
+    return (bool(_WORD.fullmatch(tok)) and bool(re.search(r"[aeiouyAEIOUY]", tok))
+            and all(_WORD_CASE.fullmatch(p) for p in re.split(r"['’-]", tok) if p))
+
+
+# English legal text, even badly misread, is 18 to 33% these words; English OCR of a
+# Hindi page produces word-like junk with almost none of them.
+_ENGLISH_COMMON = set("the of and or to in by for any such shall be is as may on with under this "
+                      "that which other not all from".split())
+
+
+def looks_english(text: str) -> bool:
+    """False for text that is not English, such as English OCR of a Hindi page."""
+    toks = _word_tokens(text)
+    if len(toks) < 30:
+        return True  # too little to tell
+    return sum(t.lower() in _ENGLISH_COMMON for t in toks) / len(toks) >= 0.05
+
+
+def good_words(text: str) -> int:
+    """How many tokens look like real English words: rewards both coverage and quality."""
+    return sum(_is_good_word(t) for t in _word_tokens(text))
+
+
+def text_quality(text: str, min_words: int = 30) -> float | None:
+    """Share of tokens that look like real English words (0 to 1).
+
+    None when there is too little text to judge, or the text is not English (Devanagari,
+    or Hindi in a legacy font), since English OCR can't improve those.
+    """
+    letters = sum(ch.isalpha() for ch in text)
+    if letters < 5 * min_words or not looks_english(text):
+        return None
+    latin = sum("a" <= ch <= "z" or "A" <= ch <= "Z" for ch in text)
+    if latin / letters < 0.6 or is_legacy_hindi(text):
+        return None
+    toks = _word_tokens(text)
+    if len(toks) < min_words:
+        return None
+    return sum(_is_good_word(t) for t in toks) / len(toks)
+
+
+def ocr_is_better(old: str, new: str) -> bool:
+    """Whether OCR text should replace existing text. Protects against OCR making a
+    document worse: the new text must be clearly fuller (and no less clean), or clearly
+    cleaner (and about as full)."""
+    old_words, new_words = good_words(old), good_words(new)
+    q_old, q_new = text_quality(old), text_quality(new)
+    if new_words >= max(1.15 * old_words, old_words + 20):
+        return q_old is None or q_new is None or q_new >= q_old - 0.03
+    return (q_old is not None and q_new is not None and q_new >= q_old + 0.03
+            and new_words >= 0.95 * old_words)

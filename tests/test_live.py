@@ -17,13 +17,15 @@ from mcp import Client
 from indiacode_mcp import server
 from indiacode_mcp.cache import Cache
 from indiacode_mcp.client import IndiaCodeClient
-from indiacode_mcp.parsing import JURISDICTIONS
+from indiacode_mcp.parsing import JURISDICTIONS, text_quality
 
 pytestmark = [pytest.mark.live, pytest.mark.anyio]
 
 CONTRACT_ACT = "AC_CEN_3_20_00035_187209_1523268996428"
 OPIUM_ACT_1876 = "4ff7727c-a542-4ea9-84f9-0d412f7ec6e1"   # repealed, scanned PDF
 INTERMEDIARY_RULES = "ad366576-843d-4906-92c7-a46c2e8b6000"  # India Code's own text is cut off
+PUNJAB_CHIEF_COURT_1866 = "eeafbab5-ba2a-46d0-8f69-cc1259a06197"  # India Code's own text is garbled
+CHHATTISGARH_POLICE_2007 = "cd03465c-6d85-42ee-be6a-1471e9100d86"  # Hindi in the Kruti Dev font
 
 
 @pytest.fixture
@@ -91,6 +93,19 @@ async def test_scanned_repealed_act_is_read_by_ocr(live):
     d = await ok("read_document", {"document": OPIUM_ACT_1876, "max_chars": 60000})
     assert d["ocr_pages"], "expected OCR on the scanned pages"
     assert "OPIUM" in d["text"].upper() and "Short title" in d["text"]
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="Tesseract not installed")
+async def test_garbled_text_is_replaced_by_better_ocr(live):
+    d = await ok("read_document", {"document": PUNJAB_CHIEF_COURT_1866, "max_chars": 60000})
+    assert "instead of India Code's own text" in d["text_source"]
+    assert text_quality(d["text"]) > 0.88
+    assert "Chief Court" in d["text"]
+
+
+async def test_legacy_hindi_text_is_flagged(live):
+    d = await ok("read_document", {"document": CHHATTISGARH_POLICE_2007})
+    assert "old font encoding" in d.get("warning", "")
 
 
 def _free_port() -> int:

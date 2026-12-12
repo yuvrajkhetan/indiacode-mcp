@@ -39,6 +39,12 @@ Every result includes an `indiacode.gov.in` link so answers can cite the officia
   characters; the connector then reads the PDF instead.
 - **Scanned PDFs**: pages with no text layer are read with Tesseract OCR (English), and
   the result says which pages were OCR'd.
+- **Garbled or incomplete text**: India Code's own text of old scans is often a poor
+  machine reading ("Received tlie ccsse~zt of tlze Goves.~zo~~"), or covers only part of
+  the PDF. The connector scores how much of the text reads as real words, OCRs garbled
+  pages again, and keeps the new text only if it is clearly better. If the text is still
+  unreliable, or is Hindi in an old font encoding, `read_document` returns a `warning`.
+  Long documents are OCR'd over several requests: each asks again and carries on.
 - **Letter case**: jurisdiction matching ignores case (all Puducherry records are stored as
   "puducherry", which an exact match misses).
 
@@ -116,7 +122,8 @@ uv run indiacode-mcp --transport http --port 8000
 | `INDIACODE_CACHE_MAX_MB` | `1000` | Disk cache size limit; least recently used entries go first. |
 | `INDIACODE_MAX_PDF_MB` | `150` | Largest PDF the connector will download. |
 | `INDIACODE_OCR` | `on` | Set `off` to skip OCR on scanned pages. |
-| `INDIACODE_OCR_MAX_PAGES` | `60` | Most scanned pages OCR'd per document (about 1 second a page on 4 cores). |
+| `INDIACODE_OCR_MAX_PAGES` | `60` | Most pages OCR'd per request (about 1 second a page on 4 cores). OCR'd pages are cached, so asking again continues. |
+| `INDIACODE_OCR_TIME_BUDGET` | `30` | Seconds of OCR per request, so a long scan can't make a request time out. |
 | `INDIACODE_OCR_WORKERS` | CPU count, up to 4 | Scanned pages OCR'd at once across all requests (each uses about 250 MB). |
 | `MCP_PATH` | `/mcp` | URL path of the MCP endpoint in HTTP mode. A hard-to-guess path acts as a shared secret. |
 | `BILLING_KILL_SWITCH_PATH` | unset | Cloud Run only: path that receives budget alerts from Pub/Sub. See `indiacode_mcp/billing_guard.py`. |
@@ -169,4 +176,5 @@ The connector works around what it can; these are in India Code itself.
 - **Text can lag recent amendments.** Check the eGazette for anything newer than the
   dates in `get_act`'s `currency` block.
 - **OCR is machine-read**, so names and figures should be checked against the PDF; margin
-  notes in old Acts can be mixed into the text. Hindi text is not OCR'd.
+  notes in old Acts can be mixed into the text. Some old scans stay partly garbled even
+  after OCR (the `warning` lists those pages). Hindi text is not OCR'd.

@@ -17,13 +17,24 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
 
 from .cache import Cache
-from .parsing import order_pdfs, parse_chapters, text_file_for
+from .parsing import (
+    POOR_QUALITY,
+    SUSPECT_QUALITY,
+    is_legacy_hindi,
+    looks_english,
+    ocr_is_better,
+    order_pdfs,
+    parse_chapters,
+    text_file_for,
+    text_quality,
+)
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +73,11 @@ OCR_MAX_PAGES = int(os.environ.get("INDIACODE_OCR_MAX_PAGES", "60"))
 # Tesseract processes allowed at once across all requests (each can use ~250 MB).
 OCR_WORKERS = max(1, int(os.environ.get("INDIACODE_OCR_WORKERS", "0")) or min(4, os.cpu_count() or 1))
 _OCR_SLOTS = threading.BoundedSemaphore(OCR_WORKERS)
+# Seconds of OCR per request, and OCR_MAX_PAGES is pages per request. OCR'd pages are
+# cached, so asking for the document again carries on where the last request stopped.
+OCR_TIME_BUDGET = float(os.environ.get("INDIACODE_OCR_TIME_BUDGET", "30"))
+# India Code text this thin for the PDF's size probably covers only part of a scan.
+SPARSE_BYTES_PER_CHAR = 400
 # India Code's own text extraction sometimes stops at 100,000 characters; text of almost
 # exactly that length is treated as cut off.
 DSPACE_TEXT_CAP = range(99_900, 100_001)
@@ -71,6 +87,42 @@ MIN_PAGE_CHARS = 40          # a page with less text than this is treated as sca
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 HANDLE_RE = re.compile(r"(\d{5,}/\d+)")
 ACT_ID_RE = re.compile(r"^AC_[A-Z0-9_\-]+$", re.I)
+
+
+class PageCache:
+    """Get and set cached OCR text by page index (thread-safe through Cache)."""
+
+    def __init__(self, get, set_):
+        self.get, self.set = get, set_
+
+
+def _pages(nums: list[int]) -> str:
+    return ", ".join(map(str, nums[:12])) + (f" and {len(nums) - 12} more" if len(nums) > 12 else "")
+
+
+def with_warning(result: dict[str, Any]) -> dict[str, Any]:
+    """Add a plain-language warning when the text can't be relied on as it stands."""
+    text = result["text"]
+    notes = []
+    quality = text_quality(text)
+    if is_legacy_hindi(text):
+        notes.append("Much of this text is Hindi in an old font encoding, which reads as gibberish; "
+                     "open the PDF to read it.")
+    elif quality is not None and quality < POOR_QUALITY:
+        notes.append(f"This text looks garbled (a poor machine reading of a scan; about {quality:.0%} "
+                     "of words read cleanly). Check names, numbers and wording against the PDF before relying on them.")
+    elif result.get("poor_pages"):
+        notes.append(f"Page(s) {_pages(result['poor_pages'])} still look garbled after OCR; check them against the PDF.")
+    if result.get("unreadable_pages"):
+        notes.append(f"Scanned page(s) {_pages(result['unreadable_pages'])} could not be read as English "
+                     "(they may be in Hindi); see the PDF.")
+    if result.get("unfinished_pages"):
+        notes.append(f"OCR stopped at its per-request limit with {len(result['unfinished_pages'])} page(s) not yet "
+                     "re-read. Ask for this document again to continue; pages already read are saved.")
+    out = {k: v for k, v in result.items() if k not in ("poor_pages", "unfinished_pages", "unreadable_pages")}
+    if notes:
+        out["warning"] = " ".join(notes)
+    return out
 
 
 class IndiaCodeError(Exception):
@@ -291,29 +343,50 @@ class IndiaCodeClient:
                 text = await self._download_text(tfile["download_url"])
                 self.cache.set(key, text, TTL_FILE_TEXT)
             if len(text) >= SHORT_TEXT and len(text) not in DSPACE_TEXT_CAP:
-                return {"text": text, "source": f"text extracted by India Code from {pdf['name']}", "ocr_pages": []}
-        return await self.pdf_text(pdf)
+                own = {"text": text, "source": f"text extracted by India Code from {pdf['name']}", "ocr_pages": []}
+                quality = text_quality(text)
+                sparse = (pdf.get("size_bytes") or 0) / len(text) > SPARSE_BYTES_PER_CHAR
+                if ocr_available() and ((quality is not None and quality < SUSPECT_QUALITY) or sparse):
+                    # India Code's text looks garbled or incomplete: read the PDF ourselves and
+                    # keep whichever is better.
+                    alt = await self.pdf_text(pdf)
+                    if ocr_is_better(text, alt["text"]):
+                        alt = {**alt, "source": alt["source"] + "; used instead of India Code's own text, "
+                                                                "which was garbled or incomplete"}
+                        return with_warning(alt)
+                    if alt.get("unfinished_pages"):
+                        own["unfinished_pages"] = alt["unfinished_pages"]
+                return with_warning(own)
+        return with_warning(await self.pdf_text(pdf))
 
     async def pdf_text(self, pdf: dict[str, Any]) -> dict[str, Any]:
-        key = f"pdf:{pdf['_uuid']}:{pdf['_md5']}:ocr={int(ocr_available())}:{OCR_MAX_PAGES}"
+        key = f"pdf2:{pdf['_uuid']}:{pdf['_md5']}:ocr={int(ocr_available())}:{OCR_MAX_PAGES}"
         cached = self.cache.get(key)
         if cached is not None:
             return cached
+        page_key = f"ocrpage:{pdf['_uuid']}:{pdf['_md5']}"
+        page_cache = PageCache(lambda i: self.cache.get(f"{page_key}:{i}"),
+                               lambda i, t: self.cache.set(f"{page_key}:{i}", t, TTL_FILE_TEXT))
         path = await self._download(pdf["download_url"], MAX_PDF_MB * 1_000_000, ".pdf")
         try:
-            result = await asyncio.to_thread(_extract_pdf, path, ocr_available(), OCR_MAX_PAGES)
+            result = await asyncio.to_thread(_extract_pdf, path, ocr_available(), OCR_MAX_PAGES,
+                                             OCR_TIME_BUDGET, page_cache)
         finally:
             os.unlink(path)
         parts = [f"text read from {pdf['name']}"]
         if result["ocr_pages"]:
-            parts.append(f"OCR on {len(result['ocr_pages'])} scanned page(s): machine-read, so check names and figures against the PDF")
+            parts.append(f"OCR on {len(result['ocr_pages'])} page(s) that were scanned or garbled: machine-read, "
+                         "so check names and figures against the PDF")
         if result["skipped_ocr_pages"]:
-            if ocr_available():
-                parts.append(f"{len(result['skipped_ocr_pages'])} more scanned page(s) not read (OCR limit of {OCR_MAX_PAGES} pages)")
-            else:
-                parts.append(f"{len(result['skipped_ocr_pages'])} scanned page(s) not read (OCR is not installed)")
+            parts.append(f"{len(result['skipped_ocr_pages'])} scanned page(s) not read (OCR is not available)")
         out = {"text": result["text"], "source": "; ".join(parts), "ocr_pages": result["ocr_pages"]}
-        self.cache.set(key, out, TTL_FILE_TEXT)
+        for k in ("poor_pages", "unreadable_pages"):
+            if result[k]:
+                out[k] = result[k]
+        if result["unfinished_pages"]:
+            out["unfinished_pages"] = result["unfinished_pages"]  # don't cache: the next call continues
+        else:
+            self.cache.set(key, out, TTL_FILE_TEXT)
         return out
 
     async def chapters(self, item: dict[str, Any], section_numbers: list[str]) -> list[dict[str, Any]]:
@@ -388,31 +461,89 @@ def _ocr_page(path: str, index: int) -> str:
                                   input=image, capture_output=True, timeout=120, env=env)
     except (subprocess.TimeoutExpired, OSError) as e:
         log.warning("OCR failed on page %d: %s", index + 1, e)
-        return ""
+        return None
     return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
-def _extract_pdf(path: str, ocr: bool, max_ocr_pages: int) -> dict[str, Any]:
+def _layer_text(path: str) -> list[str]:
+    """Text of each page from the PDF's text layer."""
     from pypdf import PdfReader
 
-    reader = PdfReader(path)
     pages = []
-    for page in reader.pages:
+    for page in PdfReader(path).pages:
         try:
             pages.append((page.extract_text() or "").strip())
         except Exception:  # a malformed page should not sink the whole document
             pages.append("")
-    scanned = [i for i, t in enumerate(pages) if len(re.sub(r"\s", "", t)) < MIN_PAGE_CHARS]
-    to_ocr = scanned[:max_ocr_pages] if ocr else []
-    if to_ocr:
-        with ThreadPoolExecutor(max_workers=OCR_WORKERS) as pool:
-            results = list(pool.map(lambda i: _ocr_page(path, i), to_ocr))
-        for i, text in zip(to_ocr, results):
-            if len(text) > len(pages[i]):
-                pages[i] = text
+    return pages
+
+
+def _page_problem(text: str) -> str | None:
+    """'scanned' (no usable text layer), 'garbled' (a poor OCR layer) or None."""
+    if len(re.sub(r"\s", "", text)) < MIN_PAGE_CHARS:
+        return "scanned"
+    quality = text_quality(text, min_words=25)
+    if quality is not None and quality < SUSPECT_QUALITY:
+        return "garbled"
+    return None
+
+
+def _extract_pdf(path: str, ocr: bool, max_ocr_pages: int, budget: float | None = None,
+                 page_cache: PageCache | None = None) -> dict[str, Any]:
+    pages = _layer_text(path)
+    problems = {i: p for i, t in enumerate(pages) if (p := _page_problem(t))}
+    to_ocr = list(problems) if ocr else []
+    results: dict[int, str | None] = {}
+    if page_cache:
+        for i in to_ocr:
+            hit = page_cache.get(i)
+            if hit is not None:
+                results[i] = hit
+    uncached = [i for i in to_ocr if i not in results]
+    todo, later = uncached[:max_ocr_pages], uncached[max_ocr_pages:]
+    if todo:
+        def task(i: int) -> str | None:
+            text = _ocr_page(path, i)
+            if text is not None and page_cache:
+                page_cache.set(i, text)
+            return text
+
+        deadline = None if budget is None else time.monotonic() + budget
+        pool = ThreadPoolExecutor(max_workers=OCR_WORKERS)
+        futures = {pool.submit(task, i): i for i in todo}
+        try:
+            for f in as_completed(futures, timeout=None if deadline is None else max(0.0, deadline - time.monotonic())):
+                results[futures[f]] = f.result()
+        except TimeoutError:
+            log.info("OCR time budget of %.0fs reached with %d page(s) left", budget,
+                     sum(i not in results for i in todo))
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        for f, i in futures.items():  # pages that finished while the pool shut down
+            if i not in results and f.done() and not f.cancelled():
+                results[i] = f.result()
+    used, unreadable = [], []
+    for i, text in results.items():
+        text = text or ""
+        if not looks_english(text):  # English OCR of a page in another language: junk
+            if problems[i] == "scanned":
+                unreadable.append(i)
+            continue
+        if problems[i] == "scanned":
+            better = len(text) > len(pages[i])
+        else:  # keep OCR only if it clearly beats the garbled layer
+            better = ocr_is_better(pages[i], text)
+        if better:
+            pages[i] = text
+            used.append(i)
+    poor = [i for i, t in enumerate(pages)
+            if (q := text_quality(t, min_words=25)) is not None and q < POOR_QUALITY]
     text = "\n\n".join(f"[Page {i + 1}]\n{t}" for i, t in enumerate(pages) if t)
     return {
         "text": text.strip(),
-        "ocr_pages": [i + 1 for i in to_ocr],
-        "skipped_ocr_pages": [i + 1 for i in scanned if i not in set(to_ocr)],
+        "ocr_pages": sorted(i + 1 for i in used),
+        "skipped_ocr_pages": [i + 1 for i, p in problems.items() if p == "scanned" and not ocr],
+        "unfinished_pages": sorted(i + 1 for i in todo + later if i not in results),
+        "poor_pages": [i + 1 for i in poor],
+        "unreadable_pages": sorted(i + 1 for i in unreadable),
     }

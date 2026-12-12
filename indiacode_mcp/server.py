@@ -63,7 +63,9 @@ How to use these tools:
 5. To list an Act's rules, notifications and the like, call search_india_code with its
    act_id and the document_type you want (query may be left empty).
 6. read_document returns the full text of any document (a rule, a notification, a whole
-   Act), in pages of text, with [Page N] markers when read from the PDF.
+   Act), in pages of text, with [Page N] markers when read from the PDF. Old scans are
+   re-read by OCR when India Code's own text is garbled or incomplete. If the result has a
+   "warning", pass it on to the user: the text may be unreliable, so point them to the PDF.
 
 Cite the India Code link ("url") for every provision you quote. Section text comes from
 India Code's consolidated version; its footnotes record the amendments applied. Use
@@ -530,9 +532,11 @@ async def read_document(
 ) -> dict[str, Any]:
     """Read the full text of any India Code document, such as the PDF of a rule, notification,
     order, repealed Act or whole Act, along with its details and file links. Long texts come
-    in pages. Scanned PDFs are read by OCR (English)."""
+    in pages. Scanned PDFs, and old scans whose stored text is garbled, are read by OCR
+    (English); a "warning" says when the text still can't be relied on."""
     c = client()
     ocr_pages: list[int] = []
+    warning = None
     try:
         item = await c.resolve(document)
         md = item.get("metadata", {})
@@ -544,6 +548,7 @@ async def read_document(
         else:
             result = await c.document_text(item)
             text, source, ocr_pages = result["text"], result["source"], result["ocr_pages"]
+            warning = result.get("warning")
     except IndiaCodeError as e:
         raise _err(e)
 
@@ -573,6 +578,8 @@ async def read_document(
     }
     if ocr_pages:
         out["ocr_pages"] = ocr_pages
+    if warning:
+        out["warning"] = warning
     if end < len(text):
         out["next_offset"] = end
     if not text:

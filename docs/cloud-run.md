@@ -97,7 +97,7 @@ which comes to many thousands of questions a month.
 | At most 1 instance | Cloud Run can't add copies of the server when busy, so the cost can't climb fast. |
 | No idle instances, CPU only during requests | Nothing is billed when nobody is asking anything. |
 | 1 vCPU with 2 GiB | Both allowances run out at the same rate, so the extra memory is free. It leaves room for OCR. |
-| OCR one page at a time, at most 30 pages per document, PDFs up to 80 MB | Keeps memory use and request times down. |
+| OCR one page at a time, at most 30 pages or 30 seconds per request, PDFs up to 80 MB | Keeps memory use and request times down. A long scan is finished over a few requests, since pages already read are kept. |
 | Secret address | Only people with the full address can use the connector. The usual `/mcp` address returns "not found". |
 | Region `us-central1` | Google's free storage allowance only applies in US regions, and its free data-transfer allowance is for traffic leaving North America. |
 | Old images deleted | Only the 2 newest container images are kept, inside the free 0.5 GB. Build uploads are deleted after a day. |
