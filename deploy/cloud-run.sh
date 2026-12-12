@@ -44,8 +44,8 @@ retry() {
   local out err attempt status
   out="$(mktemp)"; err="$(mktemp)"
   for attempt in $(seq 1 11); do
-    if "$@" >"$out" 2> >(tee "$err" >&2); then status=0; else status=$?; fi
-    wait "$!" 2>/dev/null || true   # let tee finish writing the error file
+    # Errors and progress still show as they happen, and are kept in $err to check.
+    if "$@" 2>&1 >"$out" | tee "$err" >&2; then status=0; else status=$?; fi
     if (( status == 0 )); then cat "$out"; rm -f "$out" "$err"; return 0; fi
     if (( attempt == 11 )) || ! grep -qiE 'propagat|serviceusage|SERVICE_DISABLED|has not been used in project|it is disabled' "$err"; then
       cat "$out"; rm -f "$out" "$err"; return "$status"
