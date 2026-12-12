@@ -65,7 +65,7 @@ Tesseract (`apt install tesseract-ocr` or `brew install tesseract`); without it 
 else still works.
 
 ```bash
-git clone <this repo> indiacode-mcp
+git clone https://github.com/yuvrajkhetan/indiacode-mcp.git
 ```
 
 **Claude Code:**

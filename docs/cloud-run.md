@@ -10,7 +10,8 @@ safeguards so it can't quietly run up a bill (see [What keeps it free](#what-kee
 
 1. A Google account. Use one FED can keep long term, since it will own the project and the bill.
 2. A debit or credit card. Google asks for one to verify the account, even for free use.
-3. The GitHub address of this repository, for example `https://github.com/<you>/indiacode-mcp`.
+3. Nothing to install. In Part B you download the code from
+   [github.com/yuvrajkhetan/indiacode-mcp](https://github.com/yuvrajkhetan/indiacode-mcp), which is public.
 
 ## Part A. Set up Google Cloud (once)
 
@@ -38,14 +39,11 @@ safeguards so it can't quietly run up a bill (see [What keeps it free](#what-kee
 6. Copy each command below into Cloud Shell and press Enter. If Cloud Shell asks to
    **Authorize**, click it.
 
-   Download the connector (use your repository's address):
+   Download the connector:
 
    ```bash
-   git clone https://github.com/<you>/indiacode-mcp.git
+   git clone https://github.com/yuvrajkhetan/indiacode-mcp.git
    ```
-
-   If the repository is private, Cloud Shell will ask for your GitHub username and a
-   [personal access token](https://github.com/settings/tokens) instead of your password.
 
    Go into its folder:
 
