@@ -109,6 +109,22 @@ async def test_get_section_text_and_footnotes(india_code):
     assert "Act 3 of 1951" in d["footnotes"]
 
 
+async def test_get_section_links_to_its_page_in_the_pdf(india_code):
+    d = await ok("get_section", {"act": CONTRACT_ACT, "section": "10"})
+    assert d["url"].startswith("https://indiacode.gov.in/server/api/core/bitstreams/")
+    assert d["url"].endswith("/content#page=13") and d["pdf_page"] == 13
+    assert d["india_code_page"].startswith("https://indiacode.gov.in/handle/")
+
+
+async def test_acts_and_search_results_link_to_their_pdf(india_code):
+    d = await ok("get_act", {"act": CONTRACT_ACT, "include_sections": False})
+    assert d["url"].endswith("/content") and "/bitstreams/" in d["url"]
+    assert d["india_code_page"] == "https://indiacode.gov.in/handle/123456789/496413"
+    r = await ok("search_india_code", {"query": "contract act", "jurisdiction": "CENTRAL"})
+    assert all("/bitstreams/" in x["url"] for x in r["results"] if "india_code_page" in x)
+    assert sum("/bitstreams/" in x["url"] for x in r["results"]) >= len(r["results"]) - 2
+
+
 async def test_get_section_missing(india_code):
     r = await call("get_section", {"act": CONTRACT_ACT, "section": "9999"})
     assert r.is_error and "not found" in r.content[0].text

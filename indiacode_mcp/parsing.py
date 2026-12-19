@@ -451,3 +451,81 @@ def ocr_is_better(old: str, new: str) -> bool:
         return q_old is None or q_new is None or q_new >= q_old - 0.03
     return (q_old is not None and q_new is not None and q_new >= q_old + 0.03
             and new_words >= 0.95 * old_words)
+
+
+# ---------------------------------------------------------------- finding a section in its PDF
+
+def flat_text(text: str) -> str:
+    """One line of plain text: quotes and dashes unified, whitespace collapsed."""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = t.translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
+    t = re.sub(r"[\u2010-\u2015\u2212]", "-", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+_ALNUM = re.compile(r"[A-Za-z0-9]+")
+# A run of "12. Heading. 13. Heading." entries: the arrangement of sections at the front.
+_INDEX_ENTRY = re.compile(r"(?<![\w.])\d{1,4}[A-Z]{0,4}\. [^.]{3,160}\. (?=\[?\d{1,4}[A-Z]{0,4}\. )")
+
+
+# Between words of a heading or text, PDFs can have punctuation, footnote markers ("1 [") and
+# omission stars, e.g. "Legal recognition of 1 [electronic signatures]".
+_GAP = r"(?:[^A-Za-z0-9]|\d{1,2}\s*\[|\*){0,8}"
+_BODY_STARTS = (re.compile(r"\b(?:be\s+it\s+enacted|it\s+is\s+hereby\s+enacted)\b", re.I),
+                re.compile(r"\bWHEREAS\b|\bWhereas\s+it\s+is\s+expedient"))
+
+
+def _words_pattern(text: str, n: int, loose_endings: bool = False) -> str | None:
+    words = _ALNUM.findall(text)[:n]
+    if not words:
+        return None
+    tail = r"[a-z]{0,3}" if loose_endings else ""  # "Loan" also matches "Loans"
+    return _GAP.join(re.escape(w) + tail for w in words)
+
+
+def is_index_page(page: str) -> bool:
+    return "ARRANGEMENT OF SECTIONS" in page.upper() or len(_INDEX_ENTRY.findall(page)) >= 6
+
+
+def body_pages(pages: list[str]) -> list[int]:
+    """1-based numbers of the pages after the arrangement of sections at the front."""
+    for i, page in enumerate(pages, 1):
+        if any(p.search(page) for p in _BODY_STARTS):
+            return list(range(i, len(pages) + 1))
+    return [i for i, page in enumerate(pages, 1) if not is_index_page(page)]
+
+
+def find_section_page(pages: list[str], number: str, heading: str | None, text: str | None,
+                      search_in: list[int] | None = None) -> int | None:
+    """The 1-based page of an Act's PDF on which a section starts, or None if unsure.
+
+    `pages` are the PDF's pages as flat_text; `search_in` is body_pages(pages), passed in when
+    finding many sections. Tries, in order: the number followed by the heading and a dash
+    (how most PDFs print it); the number followed by the first words of the text (PDFs with
+    headings in the margin); the number followed by the first words of the heading (India
+    Code's heading can differ slightly from the PDF's); the number followed within a few
+    lines by the first words of the text (headings changed by amendment).
+    """
+    search_in = search_in if search_in is not None else body_pages(pages)
+    lead = rf"(?<![\w.]){re.escape(number.strip())}\s*\.{_GAP}"
+    heading = re.sub(r"[\[\]]", " ", heading or "")
+    body = flat_text(text or "")
+    tries = []
+    full = _words_pattern(heading, 6, loose_endings=True)
+    if full:
+        tries.append(lead + full + r"[^A-Za-z0-9]{0,3}-")
+    opening = _words_pattern(body, 6)
+    if opening:
+        tries.append(lead + opening)
+    short = _words_pattern(heading, 3, loose_endings=True)
+    if short:
+        tries.append(lead + short)
+    opening = _words_pattern(body, 5)
+    if opening:
+        tries.append(lead + r".{0,250}?" + opening)
+    for pattern in tries:
+        rx = re.compile(pattern, re.I)
+        for i in search_in:
+            if rx.search(pages[i - 1]):
+                return i
+    return None

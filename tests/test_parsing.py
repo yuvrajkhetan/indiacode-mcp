@@ -6,6 +6,9 @@ import pytest
 
 from indiacode_mcp.cache import Cache
 from indiacode_mcp.parsing import (
+    body_pages,
+    find_section_page,
+    flat_text,
     assign_chapters,
     escape_query,
     expand_abbreviations,
@@ -232,3 +235,48 @@ def test_cache_prunes_to_size(tmp_path):
         c.set(f"k{i}", "x" * 100, ttl=60)
     total = c._db.execute("SELECT SUM(size) FROM cache").fetchone()[0]
     assert total <= 6_000
+
+
+# --------------------------------------------------------------- finding a section's page
+
+INDEX = flat_text("""THE EXAMPLE ACT, 1999 ARRANGEMENT OF SECTIONS
+1. Short title. 2. Definitions. 3. "Consent" defined. 4. Legal recognition of electronic
+signatures. 5. Loan to directors, etc. 6. Recovery of rent. 7. Power to make rules.""")
+BODY_1 = flat_text("""THE EXAMPLE ACT, 1999 ACT NO. 1 OF 1999 BE it enacted by Parliament as follows:-
+1. Short title.-This Act may be called the Example Act. 2. Definitions.-In this Act,-
+(a) "rent" means any sum payable. 3. "Consent" defined.-Two or more persons are said
+to consent when they agree upon the same thing.""")
+BODY_2 = flat_text("""4. Legal recognition of 1 [electronic signatures].-Where any law provides that
+information shall be authenticated. 3 [5. Loans to directors, etc.-(1) No company shall
+advance any loan.] 6. Where the tenant fails to pay the rent within one month, the
+landlord may apply. ______ 1. Subs. by Act 10 of 2009, s. 2. 3. Ins. by Act 1 of 2015.""")
+PAGES = [INDEX, BODY_1, BODY_2]
+
+
+def test_flat_text_unifies_quotes_dashes_and_spaces():
+    assert flat_text("“Consent”\n  defined.—Two") == '"Consent" defined.-Two'
+
+
+def test_body_pages_skip_the_arrangement_of_sections():
+    assert body_pages(PAGES) == [2, 3]
+
+
+@pytest.mark.parametrize("number,heading,text,page", [
+    ("1", "Short title.", "This Act may be called the Example Act.", 2),
+    ("3", '"Consent" defined.', "Two or more persons are said to consent", 2),
+    # footnote marker inside the heading
+    ("4", "Legal recognition of electronic signatures.", "Where any law provides that information", 3),
+    # India Code's heading differs slightly from the PDF's ("Loan" / "Loans")
+    ("5", "Loan to directors, etc.", "(1) No company shall advance any loan.", 3),
+    # heading only in the margin: found from the first words of the text
+    ("6", "Recovery of rent.", "Where the tenant fails to pay the rent within one month", 3),
+    # listed in the arrangement only: no page rather than the wrong one
+    ("7", "Power to make rules.", "The Government may make rules.", None),
+])
+def test_find_section_page(number, heading, text, page):
+    assert find_section_page(PAGES, number, heading, text) == page
+
+
+def test_footnote_numbers_are_not_sections():
+    # "1. Subs. by Act 10 of 2009" at the foot of page 3 is a footnote, not section 1.
+    assert find_section_page(PAGES, "1", "Short title.", "This Act may be called the Example Act.") == 2

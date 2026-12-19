@@ -16,7 +16,7 @@ and no login.
 | `get_section` | Full text and amendment footnotes of one section (for example "10", "66A" or "Section 135"). |
 | `read_document` | Full text of any document, such as a rule or notification PDF, a repealed Act or a whole Act, returned in pages. Scanned PDFs are read by OCR. |
 
-Every result includes an `indiacode.gov.in` link so answers can cite the official source.
+Every result links to its official PDF on `indiacode.gov.in` so answers can cite the source. A section's link opens its Act's PDF at the page where the section starts (`#page=N`, which most browsers' PDF viewers follow). Each result also carries `india_code_page`, its page on the India Code website.
 
 ### How it handles India Code's quirks
 
@@ -124,6 +124,8 @@ uv run indiacode-mcp --transport http --port 8000
 | `INDIACODE_OCR` | `on` | Set `off` to skip OCR on scanned pages. |
 | `INDIACODE_OCR_MAX_PAGES` | `60` | Most pages OCR'd per request (about 1 second a page on 4 cores). OCR'd pages are cached, so asking again continues. |
 | `INDIACODE_OCR_TIME_BUDGET` | `30` | Seconds of OCR per request, so a long scan can't make a request time out. |
+| `INDIACODE_PAGE_LOOKUP_SECONDS` | `10` | How long `get_section` waits for its Act's PDF to be read the first time, to link to the section's page. If it takes longer, the link opens the PDF at the start, and the reading carries on so later requests get the page. |
+| `INDIACODE_PAGE_LOOKUP_MAX_MB` | `40` | PDFs larger than this are linked without a page number, rather than downloaded to find it. |
 | `INDIACODE_OCR_WORKERS` | CPU count, up to 4 | Scanned pages OCR'd at once across all requests (each uses about 250 MB). |
 | `MCP_PATH` | `/mcp` | URL path of the MCP endpoint in HTTP mode. A hard-to-guess path acts as a shared secret. |
 | `BILLING_KILL_SWITCH_PATH` | unset | Cloud Run only: path that receives budget alerts from Pub/Sub. See `indiacode_mcp/billing_guard.py`. |

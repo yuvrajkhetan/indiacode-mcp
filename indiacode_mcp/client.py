@@ -27,6 +27,9 @@ from .cache import Cache
 from .parsing import (
     POOR_QUALITY,
     SUSPECT_QUALITY,
+    find_section_page,
+    flat_text,
+    is_hindi_filename,
     is_legacy_hindi,
     looks_english,
     ocr_is_better,
@@ -83,6 +86,12 @@ SPARSE_BYTES_PER_CHAR = 400
 DSPACE_TEXT_CAP = range(99_900, 100_001)
 SHORT_TEXT = 2_000           # extracted text this short may mean a scanned PDF
 MIN_PAGE_CHARS = 40          # a page with less text than this is treated as scanned
+
+# Links to a section open its Act's PDF at the section's page. Finding the page means reading
+# the PDF once (cached afterwards); a request waits this long for that before linking to the
+# PDF without a page. PDFs larger than PAGE_LOOKUP_MAX_MB are linked without a page.
+PAGE_LOOKUP_SECONDS = float(os.environ.get("INDIACODE_PAGE_LOOKUP_SECONDS", "10"))
+PAGE_LOOKUP_MAX_MB = float(os.environ.get("INDIACODE_PAGE_LOOKUP_MAX_MB", "40"))
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 HANDLE_RE = re.compile(r"(\d{5,}/\d+)")
@@ -167,6 +176,7 @@ class IndiaCodeClient:
         )
         self._sem = asyncio.Semaphore(max_concurrency)
         self.cache = cache if cache is not None else Cache()
+        self._page_reads: dict[str, asyncio.Future] = {}
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -292,6 +302,28 @@ class IndiaCodeClient:
             raise IndiaCodeError(f"No Act with act_id {act_id} on India Code.")
         return await self.item(items[0]["uuid"])
 
+    async def items_with_files(self, uuids: list[str]) -> dict[str, dict[str, Any]]:
+        """Items by id, with their file lists, in one request."""
+        uuids = [u for u in dict.fromkeys(uuids) if UUID_RE.fullmatch(u or "")]
+        if not uuids:
+            return {}
+        found, _ = await self.discover("search.resourceid:(" + " OR ".join(uuids) + ")", [],
+                                       size=len(uuids), embed_files=True)
+        return {it["uuid"]: it for it in found}
+
+    async def acts_with_files(self, act_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Acts by act_id, with their file lists, in one request."""
+        act_ids = [a for a in dict.fromkeys(act_ids) if a and ACT_ID_RE.match(a)]
+        if not act_ids:
+            return {}
+        query = "dc.identifier.act_id:(" + " OR ".join(f'"{a}"' for a in act_ids) + ")"
+        found, _ = await self.discover(query, [("identifier_collection", "ACT")], size=2 * len(act_ids),
+                                       embed_files=True)
+        out: dict[str, dict[str, Any]] = {}
+        for it in found:
+            out.setdefault(first(it.get("metadata", {}), "dc.identifier.act_id") or "", it)
+        return out
+
     async def all_children(self, act_id: str, collection: str, cap: int = 3000) -> list[dict[str, Any]]:
         filters = [("act_id", act_id), ("identifier_collection", collection)]
         size = 100
@@ -319,6 +351,67 @@ class IndiaCodeClient:
                     "_md5": (bs.get("checkSum") or {}).get("value", ""),
                 })
         return out
+
+    @classmethod
+    def english_pdf(cls, item: dict[str, Any]) -> dict[str, Any] | None:
+        """The item's English PDF on India Code, if it has one."""
+        pdfs = [f for f in order_pdfs(cls.files(item).get("ORIGINAL", [])) if not is_hindi_filename(f["name"])]
+        return pdfs[0] if pdfs else None
+
+    def _pages_key(self, pdf: dict[str, Any]) -> str:
+        return f"pages:{pdf['_uuid']}:{pdf['_md5']}"
+
+    def cached_pdf_pages(self, pdf: dict[str, Any]) -> list[str] | None:
+        return self.cache.get(self._pages_key(pdf))
+
+    async def pdf_pages(self, pdf: dict[str, Any]) -> list[str] | None:
+        """Each page's text (flat_text), from the PDF's text layer; cached. None if too large."""
+        key = self._pages_key(pdf)
+        cached = self.cache.get(key)
+        if cached is not None:
+            return cached
+        if (pdf.get("size_bytes") or 0) > PAGE_LOOKUP_MAX_MB * 1_000_000:
+            return None
+        # One read per PDF, however many requests want it. It carries on when a request
+        # stops waiting, so the next request finds the pages cached.
+        read = self._page_reads.get(key)
+        if read is None:
+            read = asyncio.ensure_future(self._read_pdf_pages(pdf, key))
+            self._page_reads[key] = read
+
+            def done(f: asyncio.Future) -> None:
+                self._page_reads.pop(key, None)
+                if not f.cancelled() and f.exception():
+                    log.warning("Could not read pages of %s: %s", pdf.get("name"), f.exception())
+
+            read.add_done_callback(done)
+        return await asyncio.shield(read)
+
+    async def _read_pdf_pages(self, pdf: dict[str, Any], key: str) -> list[str]:
+        path = await self._download(pdf["download_url"], int(PAGE_LOOKUP_MAX_MB * 1_000_000), ".pdf")
+        try:
+            pages = await asyncio.to_thread(_flat_pages, path)
+        finally:
+            os.unlink(path)
+        self.cache.set(key, pages, TTL_FILE_TEXT)
+        return pages
+
+    async def section_page(self, pdf: dict[str, Any], number: str, heading: str | None, text: str | None,
+                           wait: float | None = None) -> int | None:
+        """The page of `pdf` on which a section starts, or None if not found in time."""
+        try:
+            if wait == 0:
+                pages = self.cached_pdf_pages(pdf)
+            else:
+                pages = await asyncio.wait_for(self.pdf_pages(pdf), PAGE_LOOKUP_SECONDS if wait is None else wait)
+        except (asyncio.TimeoutError, IndiaCodeError, httpx.HTTPError, OSError):
+            return None
+        except Exception as e:  # an unreadable PDF should only cost the page number
+            log.warning("Could not find section %s in %s: %s", number, pdf.get("name"), e)
+            return None
+        if not pages:
+            return None
+        return find_section_page(pages, number, heading, text)
 
     @staticmethod
     def public_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -463,6 +556,27 @@ def _ocr_page(path: str, index: int) -> str:
         log.warning("OCR failed on page %d: %s", index + 1, e)
         return None
     return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _flat_pages(path: str) -> list[str]:
+    """Each page's text as one line (fast: PDFium rather than pypdf)."""
+    import pypdfium2 as pdfium
+
+    out = []
+    with _PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(path)
+        try:
+            for i in range(len(doc)):
+                page = doc[i]
+                textpage = page.get_textpage()
+                try:
+                    out.append(flat_text(textpage.get_text_range()))
+                finally:
+                    textpage.close()
+                    page.close()
+        finally:
+            doc.close()
+    return out
 
 
 def _layer_text(path: str) -> list[str]:

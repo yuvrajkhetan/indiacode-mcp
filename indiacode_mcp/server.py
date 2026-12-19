@@ -67,8 +67,10 @@ How to use these tools:
    re-read by OCR when India Code's own text is garbled or incomplete. If the result has a
    "warning", pass it on to the user: the text may be unreliable, so point them to the PDF.
 
-Cite the India Code link ("url") for every provision you quote. Section text comes from
-India Code's consolidated version; its footnotes record the amendments applied. Use
+Cite the "url" for every provision you quote: it opens the official PDF on India Code,
+at the section's page when that was found ("pdf_page"). "india_code_page" is the
+document's page on the India Code website. Section text comes from India Code's
+consolidated version; its footnotes record the amendments applied. Use
 get_act's "currency" block to say how up to date it is, and say when text came from OCR.
 Some major Acts are incomplete on India Code (for example the Income-tax Act, 1961 has
 only its schedules); say so rather than guessing. Quote statutory text exactly as returned.
@@ -131,7 +133,82 @@ def _pdf_list(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _summarize(item: dict[str, Any], with_preview: bool = True) -> dict[str, Any]:
+def _pdf_link(pdf: dict[str, Any] | None, page: int | None = None) -> str | None:
+    if not pdf:
+        return None
+    return pdf["download_url"] + (f"#page={page}" if page else "")
+
+
+def _links(item: dict[str, Any], pdf: dict[str, Any] | None, page: int | None = None) -> dict[str, Any]:
+    """"url" opens the official PDF (at the section's page when known), else the web page."""
+    web = page_url(item.get("handle"), item.get("uuid"))
+    link = _pdf_link(pdf, page)
+    if not link:
+        return {"url": web}
+    return {"url": link, "pdf_page": page, "india_code_page": web}
+
+
+async def _source(c: IndiaCodeClient, item: dict[str, Any], wait: float | None = None
+                  ) -> tuple[dict[str, Any] | None, int | None]:
+    """The PDF to link to for an item, and for a section the page it starts on.
+
+    A section links to its Act's English PDF. `wait` is how long to wait for the page to be
+    found (None: the default; 0: only if the Act's PDF has been read before)."""
+    try:
+        md = item.get("metadata", {})
+        if first(md, "dc.identifier.collection") == "SECTION":
+            act_id = first(md, "dc.identifier.act_id")
+            if not act_id:
+                return None, None
+            pdf = c.english_pdf(await c.act_by_act_id(act_id))
+            if not pdf:
+                return None, None
+            page = await c.section_page(pdf, first(md, "dc.identifier.section_number") or "", item.get("name"),
+                                        html_to_text(first(md, "dc.identifier.section_page_note")), wait=wait)
+            return pdf, page
+        if item.get("_embedded", {}).get("bundles") is None:  # search results come without files
+            item = await c.item(item["uuid"])
+        return c.english_pdf(item), None
+    except IndiaCodeError:
+        return None, None
+
+
+async def _search_sources(c: IndiaCodeClient, items: list[dict[str, Any]]
+                          ) -> list[tuple[dict[str, Any] | None, int | None]]:
+    """PDF links for a page of search results: two requests at most, and a section's page
+    only if its Act's PDF has been read before (a search shouldn't wait for PDFs)."""
+    def is_section(it: dict[str, Any]) -> bool:
+        return first(it.get("metadata", {}), "dc.identifier.collection") == "SECTION"
+
+    def act_id(it: dict[str, Any]) -> str:
+        return first(it.get("metadata", {}), "dc.identifier.act_id") or ""
+
+    try:
+        files, acts = await asyncio.gather(
+            c.items_with_files([it["uuid"] for it in items if not is_section(it)]),
+            c.acts_with_files([act_id(it) for it in items if is_section(it)]),
+        )
+    except IndiaCodeError:
+        return [(None, None)] * len(items)
+    out: list[tuple[dict[str, Any] | None, int | None]] = []
+    for it in items:
+        if not is_section(it):
+            full = files.get(it["uuid"])
+            out.append((c.english_pdf(full) if full else None, None))
+            continue
+        act = acts.get(act_id(it))
+        pdf = c.english_pdf(act) if act else None
+        page = None
+        if pdf:
+            md = it.get("metadata", {})
+            page = await c.section_page(pdf, first(md, "dc.identifier.section_number") or "", it.get("name"),
+                                        html_to_text(first(md, "dc.identifier.section_page_note")), wait=0)
+        out.append((pdf, page))
+    return out
+
+
+def _summarize(item: dict[str, Any], with_preview: bool = True, pdf: dict[str, Any] | None = None,
+               page: int | None = None) -> dict[str, Any]:
     md = item.get("metadata", {})
     collection = first(md, "dc.identifier.collection")
     title = item.get("name") or first(md, "dc.title")
@@ -147,7 +224,7 @@ def _summarize(item: dict[str, Any], with_preview: bool = True) -> dict[str, Any
         "date": first(md, "dc.date.issued"),
         "act_id": first(md, "dc.identifier.act_id"),
         "id": item.get("uuid"),
-        "url": page_url(item.get("handle"), item.get("uuid")),
+        **_links(item, pdf, page),
     }
     if out["jurisdiction"] and out["jurisdiction"].lower() == "puducherry":
         out["jurisdiction"] = "Puducherry"
@@ -214,7 +291,8 @@ async def search_india_code(
     """Search India Code for Acts, sections, rules, regulations, notifications, repealed Acts
     and other legislation.
 
-    Returns matching documents with their India Code link, jurisdiction, date and act_id.
+    Returns matching documents with a link to their PDF on India Code, jurisdiction, date
+    and act_id.
     Section results include a short preview of the text.
     """
     filters: list[tuple[str, str]] = []
@@ -283,9 +361,11 @@ async def search_india_code(
     except IndiaCodeError as e:
         raise _err(e)
 
+    c = client()
+    sources = await _search_sources(c, [lead for lead, _ in entries])
     results = []
-    for lead, copies in entries:
-        s = _summarize(lead)
+    for (lead, copies), (pdf, pg) in zip(entries, sources):
+        s = _summarize(lead, pdf=pdf, page=pg)
         if copies:
             s["also_in"] = [_copy_ref(c) for c in copies[:15]]
             if len(copies) > 15:
@@ -397,7 +477,7 @@ async def get_act(
         "repealed": first(md, "dc.identifier.repealed") == "true" or bool(parse_repealed_title(item.get("name"))),
         "act_id": act_id,
         "id": item.get("uuid"),
-        "url": page_url(item.get("handle"), item.get("uuid")),
+        **_links(item, c.english_pdf(item)),
         "currency": {k: v for k, v in {
             "last_modified_on_india_code": first(md, "dc.date.last_modified"),
             "added_to_india_code": first(md, "dc.date.entry_date"),
@@ -457,7 +537,7 @@ def _repealed_act_payload(item: dict[str, Any], rep: dict[str, Any]) -> dict[str
         "repealed": True,
         "repeal_note": rep.get("repeal_note"),
         "id": item.get("uuid"),
-        "url": page_url(item.get("handle"), item.get("uuid")),
+        **_links(item, IndiaCodeClient.english_pdf(item)),
         "official_pdf": _pdf_list(files.get("ORIGINAL", [])),
         "note": "India Code keeps only the PDF of this repealed Act, with no section-wise text. "
                 "Use read_document with its id to read it (older PDFs are scans read by OCR).",
@@ -470,7 +550,8 @@ async def get_section(
     act: Annotated[str, Field(description="The Act: its act_id (AC_...), id, handle or indiacode.gov.in link.")],
     section: Annotated[str, Field(description="Section number as printed, e.g. '10', '66A', 'Section 135'.")],
 ) -> dict[str, Any]:
-    """Get the full text and footnotes of one section of an Act."""
+    """Get the full text and footnotes of one section of an Act, with a link that opens the
+    Act's official PDF at the section's page."""
     c = client()
     try:
         act_id = act.strip()
@@ -496,11 +577,12 @@ async def get_section(
             "section numbers India Code uses for this Act (some Acts have no section-wise text; "
             "read_document reads their PDF)."
         )
-    out = [_section_payload(it) for it in found]
+    sources = await asyncio.gather(*[_source(c, it) for it in found])
+    out = [_section_payload(it, pdf, page) for it, (pdf, page) in zip(found, sources)]
     return out[0] if len(out) == 1 else {"matches": out}
 
 
-def _section_payload(it: dict[str, Any]) -> dict[str, Any]:
+def _section_payload(it: dict[str, Any], pdf: dict[str, Any] | None = None, page: int | None = None) -> dict[str, Any]:
     md = it.get("metadata", {})
     res = {
         "act_name": first(md, "dc.identifier.act_name"),
@@ -512,7 +594,7 @@ def _section_payload(it: dict[str, Any]) -> dict[str, Any]:
         "repealed": first(md, "dc.identifier.repealed") == "true",
         "act_id": first(md, "dc.identifier.act_id"),
         "id": it.get("uuid"),
-        "url": page_url(it.get("handle"), it.get("uuid")),
+        **_links(it, pdf, page),
     }
     return {k: v for k, v in res.items() if v not in (None, "")}
 
@@ -541,6 +623,7 @@ async def read_document(
         item = await c.resolve(document)
         md = item.get("metadata", {})
         collection = first(md, "dc.identifier.collection")
+        pdf, page = await _source(c, item)
         if collection == "SECTION":
             p = _section_payload(item)
             text = p.get("text", "") + ("\n\nFootnotes:\n" + p["footnotes"] if p.get("footnotes") else "")
@@ -568,7 +651,7 @@ async def read_document(
     chunk = text[offset: offset + max_chars]
     end = offset + len(chunk)
     out: dict[str, Any] = {
-        **_summarize(item, with_preview=False),
+        **_summarize(item, with_preview=False, pdf=pdf, page=page),
         "details": details,
         "files": _pdf_list(c.files(item).get("ORIGINAL", [])),
         "text_source": source,
